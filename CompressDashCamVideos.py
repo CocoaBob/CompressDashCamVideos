@@ -100,13 +100,16 @@ def moveD5EmergencyToVideo(papagoDir):
 def getVideoWidth(path):
     command = ['ffprobe', '-v', 'error', '-select_streams', 'v:0',
                '-show_entries', 'stream=width', '-of', 'csv=p=0', path]
-    return int(subprocess.check_output(command, text=True).strip())
+    width = int(subprocess.check_output(command, text=True).strip())
+    if width <= 0:
+        raise ValueError(f"Invalid video width: {width}")
+    return width
 
 def getVideoQuality(path):
-    if getVideoWidth(path) < 3000:
-        return "30"
-    else:
-        return "35"
+    return getVideoQualityForWidth(getVideoWidth(path))
+
+def getVideoQualityForWidth(width):
+    return "30" if width < 3000 else "35"
 
 def filenamesInDir(dir):
     filenames = [f for f in os.listdir(dir) if not f.startswith(".") and os.path.isfile(os.path.join(dir, f))]
@@ -209,7 +212,7 @@ def encodeDualCameraOutput(command, outputPath):
             raise subprocess.CalledProcessError(returnCode, encodeCommand)
         if os.path.getsize(outputPath) == 0:
             raise RuntimeError(f"FFmpeg produced an empty file: {outputPath}")
-    except BaseException:
+    except BaseException as error:
         if os.path.exists(outputPath):
             stem, extension = os.path.splitext(os.path.basename(outputPath))
             fd, failedPath = tempfile.mkstemp(prefix=f"{stem}_failed_", suffix=extension,
@@ -218,6 +221,10 @@ def encodeDualCameraOutput(command, outputPath):
             os.replace(outputPath, failedPath)
             logging.error("Saved incomplete output as %s", failedPath)
             recoverIncompleteVideo(failedPath)
+        if isinstance(error, subprocess.CalledProcessError):
+            logging.warning("Skipping %s after FFmpeg exited with code %s",
+                            outputPath, error.returncode)
+            return False
         raise
     return True
 
@@ -240,8 +247,18 @@ def getDualCameraOverlayFilter(frontWidth):
 def compressDualCameraVideos(outputDir, completedDir, processor, codec, quality):
     filenames = list(filter(lambda f: f.endswith("_a.MP4") or f.endswith("_b.MP4"), filenamesInDir(outputDir)))
     if len(filenames) == 0:
-        logging.warning("Didn't find any _a/_b file to process: " + outputDir)
+        logging.warning("Didn't find any _a/_b file to process: %s", os.path.abspath(outputDir))
         return
+
+    # Validate both cameras before pairing so a readable clip can still be encoded alone.
+    videoWidths = {}
+    for filename in filenames:
+        filePath = os.path.join(outputDir, filename)
+        try:
+            videoWidths[filename] = getVideoWidth(filePath)
+        except (subprocess.CalledProcessError, ValueError):
+            logging.warning("Skipping unreadable video: %s", filePath)
+    filenames = list(videoWidths)
 
     skipNextFile = False
     for i in range(len(filenames)):
@@ -255,11 +272,13 @@ def compressDualCameraVideos(outputDir, completedDir, processor, codec, quality)
         interval = abs((dtCurr - dtNext).total_seconds())
 
         # If both A & B are found (10 seconds tolerance), compress them to the same PIP video
-        if filenameCurr != filenameNext and interval <= 10:
-            mainFile = os.path.join(outputDir, (filenameCurr if filenameCurr.endswith("_a.MP4") else filenameNext))
+        if filenameCurr[-6:] != filenameNext[-6:] and interval <= 10:
+            mainFilename = filenameCurr if filenameCurr.endswith("_a.MP4") else filenameNext
+            mainFile = os.path.join(outputDir, mainFilename)
             outputPath = mainFile[:-6]
             overlayFile = os.path.join(outputDir, (filenameNext if filenameNext.endswith("_b.MP4") else filenameCurr))
-            overlayFilter = getDualCameraOverlayFilter(getVideoWidth(mainFile))
+            frontWidth = videoWidths[mainFilename]
+            overlayFilter = getDualCameraOverlayFilter(frontWidth)
             command = ['ffmpeg', '-nostdin', '-stats', '-loglevel', 'error', '-hwaccel', 'auto',
                         '-i', overlayFile,
                         '-i', mainFile,
@@ -276,7 +295,7 @@ def compressDualCameraVideos(outputDir, completedDir, processor, codec, quality)
                         '-x265-params', 'log-level=error',
                         '-g', '240',
                         '-b:v', '0',
-                        '-crf', str(quality if quality != 0 else getVideoQuality(mainFile))
+                        '-crf', str(quality if quality != 0 else getVideoQualityForWidth(frontWidth))
                         ])
                 elif processor == 1: # Nvidia GPU
                     command.extend([
@@ -325,7 +344,8 @@ def compressDualCameraVideos(outputDir, completedDir, processor, codec, quality)
                         '-x265-params', 'log-level=error',
                         '-g', '240',
                         '-b:v', '0',
-                        '-crf', str(quality if quality != 0 else getVideoQuality(filePath))
+                        '-crf', str(quality if quality != 0 else
+                                    getVideoQualityForWidth(videoWidths[filenameCurr]))
                         ])
                 elif processor == 1:
                     command.extend([
